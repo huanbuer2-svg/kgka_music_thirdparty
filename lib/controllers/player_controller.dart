@@ -275,7 +275,9 @@ class PlayerController extends ChangeNotifier {
     );
     _desktopLyrics.setVisibilityChangedHandler(_handleDesktopLyricsVisibility);
     _positionSub = audioPlayer.positionStream.listen((value) {
-      if (!_isSeeking) {
+      // 切歌（换源）期间 positionStream 报的仍是上一首的进度：既不能发布到 UI，
+      // 也不能让它把进度条继续往前推——那段音频此刻只是被静音了，并没有停。
+      if (!_isSeeking && !_isChangingSource) {
         _setPositionBase(value, playing: isPlaying);
       }
       _maybeCompleteFromPosition(value);
@@ -771,13 +773,15 @@ class PlayerController extends ChangeNotifier {
         audioPlayer.processingState != ProcessingState.completed &&
         !_isHandlingCompletion;
     if (previousSong != null && previousSong != song) {
-      if (wasPlaying) {
-        // 用户手动切歌且旧音频正在播放时，仅静音旧音频，
-        // 避免网络解析加载期间继续外放，同时保持 Audio Focus 与 WakeLock 不中断；
-        // 绝不能在后台切歌或自然播完切歌时调用 pause()，否则会导致系统释放 WakeLock 并撤销 Audio Focus，
-        // 造成黑屏切歌卡住不播、必须点亮屏幕才恢复播放。
-        unawaited(audioPlayer.setVolume(0.0));
-      }
+      // 用户手动切歌且旧音频正在播放时，仅静音旧音频，
+      // 避免网络解析加载期间继续外放，同时保持 Audio Focus 与 WakeLock 不中断；
+      // 绝不能在后台切歌或自然播完切歌时调用 pause()，否则会导致系统释放 WakeLock 并撤销 AudioFocus，
+      // 造成黑屏切歌卡住不播、必须点亮屏幕才恢复播放。
+      //
+      // 但静音不等于停止：旧音频仍会推进 positionStream。这里必须同时把进度归零，
+      // 否则界面表现为「没声音、进度从上一首的位置继续走」。
+      unawaited(audioPlayer.setVolume(0.0));
+      _setPositionBase(Duration.zero, playing: false);
     }
     currentSong = song;
     // 用户主动点歌/切歌后，磁盘上待恢复的进度不再适用
@@ -923,17 +927,28 @@ class PlayerController extends ChangeNotifier {
       if (requestSerial != _playRequestSerial) return;
       debugPrint('[KA Music][playback] request=$requestSerial failed: $error');
       errorMessage = error.toString();
-      unawaited(_audioHandler.pause());
-      // 失败时把旧音源清掉，否则播放器里还挂着上一首，用户再点播放听到的是旧歌。
-      // 必须 catchError：iOS 上 stop 偶发抛错，未捕获会直接崩（上一版就是这么回归的）。
-      unawaited(
-        _audioHandler.stop().catchError((Object error) {
-          debugPrint('[KA Music][playback] 清理旧音源失败：$error');
-        }),
-      );
-      if (wasPlaying) {
-        unawaited(audioPlayer.setVolume(_userVolume));
+      // 失败时必须真正停住旧音源并归零：只 pause 的话 iOS 上可能仍保留时间轴，
+      // 用户看到的就是静音状态下进度继续跑。
+      try {
+        await _audioHandler.pause();
+      } catch (pauseError) {
+        debugPrint('[KA Music][playback] 暂停失败：$pauseError');
       }
+      // 必须 catch：iOS 上 stop 偶发抛错，未捕获会直接崩（上一版就是这么回归的）。
+      try {
+        await _audioHandler
+            .stop()
+            .timeout(
+              const Duration(seconds: 3),
+              onTimeout: () {
+                debugPrint('[KA Music][playback] 清理旧音源超时');
+              },
+            );
+      } catch (stopError) {
+        debugPrint('[KA Music][playback] 清理旧音源失败：$stopError');
+      }
+      _setPositionBase(Duration.zero, playing: false);
+      unawaited(audioPlayer.setVolume(_userVolume));
       isPreparing = false;
       notifyListeners();
     } finally {
